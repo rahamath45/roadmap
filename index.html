@@ -1,0 +1,277 @@
+
+
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Vehicle Movement Simulation on Map</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+    integrity="sha256-sA+q0b6kT9oJ6S2g0v6bZqDkGk/4Y1k2bV0cZ8a4r6k=" crossorigin="" />
+  <style>
+    :root{--bg:#0f1724;--card:#0b1220;--accent:#06b6d4;--muted:#94a3b8}
+    html,body,#map{height:100%;margin:0}
+    body{font-family:Inter,system-ui,Arial;background:linear-gradient(180deg,#061223 0%, #071627 100%);color:#e6eef6}
+    .app{display:flex;flex-direction:column;height:100%}
+    header{padding:10px 14px;display:flex;align-items:center;gap:12px}
+    .title{font-weight:600;font-size:18px}
+    .controls{display:flex;gap:8px;align-items:center;margin-left:auto}
+    .btn{background:var(--card);border:1px solid rgba(255,255,255,0.04);color:inherit;padding:8px 10px;border-radius:8px;cursor:pointer}
+    .btn:active{transform:translateY(1px)}
+    .panel{position:absolute;right:12px;top:72px;background:rgba(11,18,32,0.9);padding:12px;border-radius:10px;backdrop-filter:blur(6px);box-shadow:0 6px 18px rgba(2,6,23,0.6);min-width:220px}
+    .panel h4{margin:0 0 8px 0;font-size:14px}
+    .info{font-size:13px;color:var(--muted);line-height:1.6}
+    .map-wrap{flex:1;position:relative}
+    #map{height:100%;width:100%}
+    .footer{padding:8px 14px;font-size:13px;color:var(--muted);display:flex;gap:8px;align-items:center}
+    .speed{width:120px}
+    @media (max-width:640px){.panel{left:12px;right:12px;top:72px}}
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header>
+      <div class="title">Vehicle Movement Simulation</div>
+      <div class="controls">
+        <button id="playPause" class="btn">Play</button>
+        <label style="display:flex;align-items:center;gap:6px;font-size:13px;color:var(--muted)">Speed
+          <input id="speed" type="range" min="0.25" max="4" step="0.25" value="1" class="speed">
+        </label>
+        <button id="resetBtn" class="btn">Reset</button>
+      </div>
+    </header>
+
+    <div class="map-wrap">
+      <div id="map"></div>
+
+      <div class="panel" id="panel">
+        <h4>Vehicle Info</h4>
+        <div class="info">
+          <div>Lat,Lng: <span id="coords">-</span></div>
+          <div>Timestamp: <span id="ts">-</span></div>
+          <div>Elapsed: <span id="elapsed">0s</span></div>
+          <div>Speed (est): <span id="spd">-</span></div>
+          <div>Points loaded: <span id="count">0</span></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="footer">
+      <div style="flex:1">Tip: If you're opening files directly (file://) some browsers block fetch. Use a simple static server: <code>python -m http.server 8000</code></div>
+    </div>
+  </div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+    integrity="sha256-o9N1j8JyZ5gGv3lE2a2h0SZC6kGqvL0Q5xgZldP2Qt4=" crossorigin=""></script>
+
+  <script>
+    // === CONFIG ===
+    const JSON_FILE = 'dummy-route.json'; // place this file in same folder
+    // === END CONFIG ===
+
+    // App state
+    let map, marker, routeLine, played = false, points = [], animationId = null;
+    let currentIndex = 0; // index of point we are moving FROM (toward index+1)
+    let startTime = null; // simulation start time
+    let elapsed = 0;
+    let speedMultiplier = 1;
+
+    function initMap(center) {
+      map = L.map('map', {zoomControl:true}).setView(center, 15);
+      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        maxZoom: 19,
+        attribution: '© OpenStreetMap'
+      }).addTo(map);
+
+      routeLine = L.polyline([], {color: '#06b6d4', weight:4}).addTo(map);
+
+      const vehicleIcon = L.icon({
+        iconUrl: 'https://cdn-icons-png.flaticon.com/512/61/61231.png',
+        iconSize: [40,40],
+        iconAnchor: [20,20]
+      });
+
+      marker = L.marker(center, {icon: vehicleIcon}).addTo(map);
+    }
+
+    function formatTS(tsStr){
+      if(!tsStr) return '-';
+      const d = new Date(tsStr);
+      if(isNaN(d)) return tsStr;
+      return d.toLocaleString();
+    }
+
+    function updatePanel(pt){
+      document.getElementById('coords').textContent = pt.latitude.toFixed(6) + ', ' + pt.longitude.toFixed(6);
+      document.getElementById('ts').textContent = pt.timestamp ? formatTS(pt.timestamp) : '-';
+      document.getElementById('count').textContent = points.length;
+    }
+
+    // Linear interpolation between two coords
+    function lerp(a,b,t){return a + (b-a)*t}
+
+    function animateSegment(fromPt, toPt, durationMs, onFinish){
+      const start = performance.now();
+      function step(now){
+        const dt = now - start;
+        let t = Math.min(1, dt / durationMs);
+        // allow speed multiplier to speed up/slow down
+        t = Math.min(1, t * speedMultiplier);
+        const lat = lerp(fromPt.latitude, toPt.latitude, t);
+        const lng = lerp(fromPt.longitude, toPt.longitude, t);
+        marker.setLatLng([lat, lng]);
+        routeLine.addLatLng([lat, lng]);
+        map.panTo([lat,lng], {animate:false});
+        updatePanel({latitude:lat, longitude:lng, timestamp: toPt.timestamp});
+        // update elapsed approx
+        elapsed = (performance.now() - startTime) / 1000 * speedMultiplier;
+        document.getElementById('elapsed').textContent = elapsed.toFixed(1) + 's';
+
+        if(t < 1 && played){
+          animationId = requestAnimationFrame(step);
+        } else {
+          if(onFinish) onFinish();
+        }
+      }
+      animationId = requestAnimationFrame(step);
+    }
+
+    async function loadPoints(){
+      try{
+        const res = await fetch(JSON_FILE);
+        if(!res.ok) throw new Error('Failed to fetch '+JSON_FILE+' (serve files with a local server)');
+        points = await res.json();
+        if(!Array.isArray(points) || points.length < 2) throw new Error('dummy-route.json must be an array with >= 2 points');
+        document.getElementById('count').textContent = points.length;
+        return points;
+      }catch(err){
+        alert('Error loading points: '+err.message);
+        console.error(err);
+      }
+    }
+
+    function startSimulation(){
+      if(points.length < 2) return;
+      if(!startTime) startTime = performance.now();
+      played = true;
+      document.getElementById('playPause').textContent = 'Pause';
+      runNextSegment();
+    }
+
+    function pauseSimulation(){
+      played = false;
+      document.getElementById('playPause').textContent = 'Play';
+      if(animationId) cancelAnimationFrame(animationId);
+      animationId = null;
+    }
+
+    function resetSimulation(){
+      pauseSimulation();
+      currentIndex = 0;
+      startTime = null;
+      elapsed = 0;
+      routeLine.setLatLngs([]);
+      marker.setLatLng([points[0].latitude, points[0].longitude]);
+      map.setView([points[0].latitude, points[0].longitude], 15);
+      updatePanel(points[0]);
+      document.getElementById('elapsed').textContent = '0s';
+    }
+
+    function runNextSegment(){
+      if(!played) return;
+      if(currentIndex >= points.length - 1){
+        // finished
+        pauseSimulation();
+        return;
+      }
+      const fromPt = points[currentIndex];
+      const toPt = points[currentIndex+1];
+      // compute duration from timestamps if provided, otherwise 2000ms default
+      let duration = 2000; // ms
+      if(fromPt.timestamp && toPt.timestamp){
+        const dt = new Date(toPt.timestamp) - new Date(fromPt.timestamp);
+        if(!isNaN(dt) && dt > 0) duration = dt;
+      }
+      // cap and ensure minimum duration
+      duration = Math.max(200, Math.min(duration, 60000));
+
+      animateSegment(fromPt, toPt, duration, ()=>{
+        // move to exact target
+        marker.setLatLng([toPt.latitude,toPt.longitude]);
+        routeLine.addLatLng([toPt.latitude,toPt.longitude]);
+        currentIndex++;
+        // small delay before next, skip if paused
+        if(played) setTimeout(runNextSegment, 150 / speedMultiplier);
+      });
+    }
+
+    // UI wiring
+    document.getElementById('playPause').addEventListener('click', ()=>{
+      if(!played) startSimulation(); else pauseSimulation();
+    });
+
+    document.getElementById('resetBtn').addEventListener('click', ()=>{
+      resetSimulation();
+    });
+
+    document.getElementById('speed').addEventListener('input', (e)=>{
+      speedMultiplier = parseFloat(e.target.value);
+      document.getElementById('spd').textContent = speedMultiplier + 'x';
+    });
+
+    // bootstrap
+    (async function(){
+      const pts = await loadPoints();
+      if(!pts) return;
+      initMap([pts[0].latitude, pts[0].longitude]);
+      // draw full route faintly for context
+      const fullRoute = pts.map(p=>[p.latitude,p.longitude]);
+      L.polyline(fullRoute, {color:'#ffffff', weight:2, opacity:0.12}).addTo(map);
+      // set marker to first point
+      marker.setLatLng([pts[0].latitude, pts[0].longitude]);
+      map.fitBounds(L.polyline(fullRoute).getBounds(), {padding:[40,40]});
+      updatePanel(pts[0]);
+    })();
+  </script>
+
+  <!-- ===== dummy-route.json ===== -->
+  <!-- Save the following JSON into a file named `dummy-route.json` in the same folder as index.html -->
+  <!-- Example contains 20-ish points around Hyderabad (17.385,78.486) with 5s intervals -->
+  <!-- dummy-route.json -->
+  <!--
+  [
+    { "latitude": 17.385044, "longitude": 78.486671, "timestamp": "2025-12-09T10:00:00Z" },
+    { "latitude": 17.385200, "longitude": 78.486800, "timestamp": "2025-12-09T10:00:05Z" },
+    { "latitude": 17.385450, "longitude": 78.486900, "timestamp": "2025-12-09T10:00:10Z" },
+    { "latitude": 17.385900, "longitude": 78.487100, "timestamp": "2025-12-09T10:00:15Z" },
+    { "latitude": 17.386400, "longitude": 78.487500, "timestamp": "2025-12-09T10:00:20Z" },
+    { "latitude": 17.387000, "longitude": 78.488000, "timestamp": "2025-12-09T10:00:25Z" },
+    { "latitude": 17.387600, "longitude": 78.488500, "timestamp": "2025-12-09T10:00:30Z" },
+    { "latitude": 17.388200, "longitude": 78.489100, "timestamp": "2025-12-09T10:00:35Z" },
+    { "latitude": 17.388700, "longitude": 78.489600, "timestamp": "2025-12-09T10:00:40Z" },
+    { "latitude": 17.389100, "longitude": 78.489900, "timestamp": "2025-12-09T10:00:45Z" },
+    { "latitude": 17.389600, "longitude": 78.490300, "timestamp": "2025-12-09T10:00:50Z" },
+    { "latitude": 17.390100, "longitude": 78.490800, "timestamp": "2025-12-09T10:00:55Z" }
+  ]
+  -->
+
+  <!-- README (quick) -->
+  <!--
+  How to run:
+  1) Save `index.html` (this file) and create file `dummy-route.json` using the JSON content above.
+  2) Run a local static server in that folder (e.g. python -m http.server 8000)
+  3) Open http://localhost:8000 in your browser
+
+  Notes & Optional Enhancements (left as optional):
+  - Use Mapbox or Google Maps for a different basemap and better styling.
+  - Add vehicle rotation following heading (compute bearing between points).
+  - Use encoded polyline and the Google/Mapbox directions API to generate realistic routes.
+  - Add pause-on-hover, a timeline scrubber, and ability to jump to any point.
+  - Add saving/export of the route and timestamped logs.
+
+  If you want, I can:
+  - Convert this to a React or Vue single-file app.
+  - Add heading/rotation and smoother easing curves.
+  - Implement encoded polyline import/export or Mapbox directions mock.
+  -->
+</body>
+</html>
